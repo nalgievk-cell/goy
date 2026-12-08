@@ -17,7 +17,7 @@ from typing import Any, Iterable
 
 import aiosqlite
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 CHANNEL_COLUMNS: dict[str, str] = {
     "relevance_score": "INTEGER NOT NULL DEFAULT 0",
@@ -31,10 +31,15 @@ CHANNEL_COLUMNS: dict[str, str] = {
     "legacy_category": "TEXT",
     "legacy_relevance": "INTEGER",
     "legacy_language": "TEXT",
+    "run_id": "INTEGER",
 }
 
 RUN_COLUMNS: dict[str, str] = {
     "kind": "TEXT NOT NULL DEFAULT 'search'",
+    "current_query": "TEXT",
+    "query_group": "TEXT",
+    "language_filter": "TEXT NOT NULL DEFAULT 'ALL'",
+    "seed_channel": "TEXT",
 }
 
 # Columns used by in-chat browsing.  ``content`` is deliberately excluded:
@@ -42,13 +47,14 @@ RUN_COLUMNS: dict[str, str] = {
 CARD_COLUMNS = (
     "channel_id, username, title, url, language, category, relevance_score, "
     "subscribers, description, source, last_post_at, posts_count, "
-    "discovered_at, last_checked, status"
+    "discovered_at, last_checked, status, run_id"
 )
 
 SORT_SQL = {
     "relevance": "relevance_score DESC, COALESCE(subscribers, 0) DESC, title COLLATE NOCASE",
     "subscribers": "COALESCE(subscribers, 0) DESC, relevance_score DESC",
     "new": "discovered_at DESC, relevance_score DESC",
+    "last_post": "last_post_at DESC, relevance_score DESC",
     "title": "title COLLATE NOCASE",
     "random": "RANDOM()",
 }
@@ -133,7 +139,8 @@ class Store:
                         status TEXT NOT NULL DEFAULT 'active',
                         legacy_category TEXT,
                         legacy_relevance INTEGER,
-                        legacy_language TEXT
+                        legacy_language TEXT,
+                        run_id INTEGER
                     )"""
                 )
 
@@ -150,7 +157,11 @@ class Store:
                         stats_json TEXT NOT NULL DEFAULT '{}',
                         last_query_index INTEGER NOT NULL DEFAULT 0,
                         queries_total INTEGER NOT NULL DEFAULT 0,
-                        kind TEXT NOT NULL DEFAULT 'search'
+                        kind TEXT NOT NULL DEFAULT 'search',
+                        current_query TEXT,
+                        query_group TEXT,
+                        language_filter TEXT NOT NULL DEFAULT 'ALL',
+                        seed_channel TEXT
                     )"""
                 )
 
@@ -238,10 +249,31 @@ class Store:
                 await db.execute("SELECT * FROM channels WHERE channel_id=?", (channel_id,))
             ).fetchone()
 
+    async def append_source(self, channel_id: int, source: str | None) -> None:
+        """Keep distinct discovery sources for an already-seen channel."""
+        source = (source or "").strip()
+        if not source:
+            return
+        async with self._lock:
+            async with self._db() as db:
+                await db.execute(
+                    """UPDATE channels
+                       SET source = CASE
+                         WHEN source IS NULL OR source = '' THEN ?
+                         WHEN instr('|' || replace(source, ' | ', '|') || '|', '|' || ? || '|') > 0 THEN source
+                         ELSE substr(source || ' | ' || ?, 1, 1000)
+                       END
+                       WHERE channel_id = ?""",
+                    (source, source, source, int(channel_id)),
+                )
+                await db.commit()
+
     async def upsert(self, item: dict) -> UpsertResult:
         """Insert or update a channel, returning what actually happened."""
         category = item.get("category") or "Периодический"
-        is_rejected = category == "Нерелевантный"
+        # This project now keeps only specialized channels in the active list.
+        # Periodic candidates are retained in the archive for later review.
+        is_rejected = category in {"Нерелевантный", "Периодический"}
         status = "rejected" if is_rejected else "active"
         now = now_iso()
         values = {
@@ -265,6 +297,7 @@ class Store:
             "classification_json": item.get("classification_json"),
             "updated_at": now,
             "status": status,
+            "run_id": item.get("run_id"),
         }
 
         async with self._lock:
@@ -276,7 +309,7 @@ class Store:
                     )
                 ).fetchone()
 
-                if existing is None and is_rejected:
+                if existing is None and category == "Нерелевантный":
                     return UpsertResult("rejected", existing=False, channel_id=values["channel_id"])
 
                 await db.execute(
@@ -284,12 +317,12 @@ class Store:
                        (channel_id, username, title, url, language, category, relevance,
                         relevance_score, subscribers, description, content, source,
                         last_checked, discovered_at, last_post_at, posts_count,
-                        relevance_reason, classification_json, updated_at, status)
+                        relevance_reason, classification_json, updated_at, status, run_id)
                        VALUES
                        (:channel_id, :username, :title, :url, :language, :category, :relevance,
                         :relevance_score, :subscribers, :description, :content, :source,
                         :last_checked, :discovered_at, :last_post_at, :posts_count,
-                        :relevance_reason, :classification_json, :updated_at, :status)
+                        :relevance_reason, :classification_json, :updated_at, :status, :run_id)
                        ON CONFLICT(channel_id) DO UPDATE SET
                          username=COALESCE(excluded.username, channels.username),
                          title=excluded.title,
@@ -305,14 +338,21 @@ class Store:
                            WHEN channels.content IS NULL THEN excluded.content
                            WHEN length(excluded.content) >= length(channels.content) THEN excluded.content
                            ELSE channels.content END,
-                         source=COALESCE(channels.source, excluded.source),
+                         source=CASE
+                           WHEN excluded.source IS NULL OR excluded.source = '' THEN channels.source
+                           WHEN channels.source IS NULL OR channels.source = '' THEN excluded.source
+                           WHEN instr('|' || replace(channels.source, ' | ', '|') || '|', '|' || excluded.source || '|') > 0
+                             THEN channels.source
+                           ELSE substr(channels.source || ' | ' || excluded.source, 1, 1000)
+                         END,
                          last_checked=excluded.last_checked,
                          last_post_at=COALESCE(excluded.last_post_at, channels.last_post_at),
                          posts_count=MAX(channels.posts_count, excluded.posts_count),
                          relevance_reason=excluded.relevance_reason,
                          classification_json=excluded.classification_json,
                          updated_at=excluded.updated_at,
-                         status=excluded.status""",
+                         status=excluded.status,
+                         run_id=COALESCE(excluded.run_id, channels.run_id)""",
                     values,
                 )
                 await db.commit()
@@ -341,7 +381,11 @@ class Store:
         status: str | None = None,
     ) -> None:
         if status is None:
-            status = "rejected" if category == "Нерелевантный" else "active"
+            status = (
+                "rejected"
+                if category in {"Нерелевантный", "Периодический"}
+                else "active"
+            )
         async with self._lock:
             async with self._db() as db:
                 await db.execute(
@@ -430,10 +474,13 @@ class Store:
         category: str | None,
         language: str | None,
         include_archived: bool,
+        run_id: int | None = None,
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
-        if not include_archived:
+        if include_archived:
+            clauses.append("(status='rejected' OR category IN ('Нерелевантный', 'Периодический'))")
+        else:
             clauses.append("status='active'")
             clauses.append("category <> 'Нерелевантный'")
         if category and category != "all":
@@ -442,6 +489,9 @@ class Store:
         if language and language != "all":
             clauses.append("language = ?")
             params.append(language)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(int(run_id))
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         return where, params
 
@@ -454,9 +504,10 @@ class Store:
         limit: int = 5,
         offset: int = 0,
         include_archived: bool = False,
+        run_id: int | None = None,
     ) -> list[aiosqlite.Row]:
         """Return a filtered page of channels for in-chat browsing."""
-        where, params = self._browse_filter(category, language, include_archived)
+        where, params = self._browse_filter(category, language, include_archived, run_id)
         order = SORT_SQL.get(sort, SORT_SQL["relevance"])
         query = (
             f"SELECT {CARD_COLUMNS} FROM channels {where} "
@@ -472,8 +523,9 @@ class Store:
         category: str | None = None,
         language: str | None = None,
         include_archived: bool = False,
+        run_id: int | None = None,
     ) -> int:
-        where, params = self._browse_filter(category, language, include_archived)
+        where, params = self._browse_filter(category, language, include_archived, run_id)
         async with self._db() as db:
             row = await (
                 await db.execute(f"SELECT COUNT(*) AS n FROM channels {where}", params)
@@ -557,7 +609,15 @@ class Store:
                 await db.commit()
 
     # ------------------------------------------------------------------ runs
-    async def start_run(self, plan: Iterable[str], *, kind: str = "search") -> int:
+    async def start_run(
+        self,
+        plan: Iterable[str],
+        *,
+        kind: str = "search",
+        query_group: str | None = None,
+        language_filter: str = "ALL",
+        seed_channel: str | None = None,
+    ) -> int:
         plan_list = list(plan)
         plan_json = json.dumps(plan_list, ensure_ascii=False)
         async with self._lock:
@@ -565,9 +625,9 @@ class Store:
                 cur = await db.execute(
                     """INSERT INTO search_runs
                        (started_at, status, plan_json, stats_json, last_query_index,
-                        queries_total, kind)
-                       VALUES (?, 'running', ?, '{}', 0, ?, ?)""",
-                    (now_iso(), plan_json, len(plan_list), kind),
+                        queries_total, kind, query_group, language_filter, seed_channel)
+                       VALUES (?, 'running', ?, '{}', 0, ?, ?, ?, ?, ?)""",
+                    (now_iso(), plan_json, len(plan_list), kind, query_group, language_filter, seed_channel),
                 )
                 await db.commit()
                 return int(cur.lastrowid)
@@ -579,18 +639,20 @@ class Store:
         stats: dict,
         last_query_index: int,
         status: str = "running",
+        current_query: str | None = None,
     ) -> None:
         async with self._lock:
             async with self._db() as db:
                 await db.execute(
                     """UPDATE search_runs
-                       SET stats_json=?, last_query_index=?, status=?, queries_total=?
+                       SET stats_json=?, last_query_index=?, status=?, queries_total=?, current_query=?
                        WHERE id=?""",
                     (
                         json.dumps(stats, ensure_ascii=False),
                         int(last_query_index),
                         status,
                         int(stats.get("queries_total", 0)),
+                        current_query,
                         run_id,
                     ),
                 )
@@ -620,7 +682,7 @@ class Store:
                 await db.execute(
                     """SELECT * FROM search_runs
                        WHERE status IN ('paused', 'running', 'interrupted')
-                         AND kind = 'search'
+                         AND kind IN ('search', 'quick_test', 'group')
                        ORDER BY id DESC LIMIT 1"""
                 )
             ).fetchone()
@@ -634,6 +696,15 @@ class Store:
                     )
                 ).fetchall()
             )
+
+    async def get_run(self, run_id: int) -> aiosqlite.Row | None:
+        async with self._db() as db:
+            return await (await db.execute("SELECT * FROM search_runs WHERE id=?", (int(run_id),))).fetchone()
+
+    async def has_running_run(self) -> bool:
+        async with self._db() as db:
+            row = await (await db.execute("SELECT 1 FROM search_runs WHERE status='running' LIMIT 1")).fetchone()
+            return bool(row)
 
     async def mark_interrupted_runs(self) -> None:
         """Called on startup: runs left in 'running' were interrupted."""

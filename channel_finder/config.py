@@ -60,6 +60,11 @@ class Settings:
     database_path: str = _as_path(_env("DATABASE_PATH", "channels.sqlite3"))
     max_channels: int = _env_int("MAX_CHANNELS", 1000)
 
+    # Telegram Mini App API (keep localhost behind an HTTPS reverse proxy).
+    web_host: str = _env("WEB_HOST", "127.0.0.1")
+    web_port: int = _env_int("WEB_PORT", 8765)
+    web_app_url: str = _env("WEB_APP_URL")
+
     # Search depth / throughput
     search_limit: int = _env_int("SEARCH_LIMIT", 50)
     search_pages: int = _env_int("SEARCH_PAGES", 2)

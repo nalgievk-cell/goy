@@ -1,0 +1,5 @@
+{
+  "name": "Channel Finder",
+  "description": "Telegram Mini App for browsing, filtering, analyzing, and discovering public Telegram channels.",
+  "requestFramePermissions": []
+}

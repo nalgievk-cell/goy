@@ -6,7 +6,7 @@ import json
 import logging
 from dataclasses import dataclass
 
-from .classifier import CATEGORY_IRRELEVANT, classify_channel
+from .classifier import CATEGORY_IRRELEVANT, CATEGORY_PERIODIC, classify_channel
 from .database import Store
 from .language import detect_language
 
@@ -64,7 +64,11 @@ async def reclassify_existing(store: Store) -> ReclassifyReport:
         old_language = row["language"] or "UNKNOWN"
         old_category = row["category"] or ""
         old_status = row["status"] or "active"
-        new_status = "rejected" if category == CATEGORY_IRRELEVANT else "active"
+        new_status = (
+            "rejected"
+            if category in {CATEGORY_IRRELEVANT, CATEGORY_PERIODIC}
+            else "active"
+        )
 
         if language.code != old_language:
             report.changed_language += 1

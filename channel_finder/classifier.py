@@ -1,14 +1,14 @@
 """Context-aware channel classification.
 
 The classifier looks at the channel title, its description and up to 30 recent
-posts.  It does not promote a channel to a topic category because one keyword
-happened to appear once: it combines term specificity, frequency, field
-importance (title > description > posts) and the share of topical posts.
+posts. A channel only qualifies when specific target terms recur in its posts;
+title and description help explain the result but cannot pass the specialization
+gate on their own.
 
 Categories:
-    Основной       - predominantly YouTube / YouTube automation / AI automation
-    Смежный        - AI tools, business automation, video editing, marketing
-    Периодический  - another main theme, but occasionally useful posts
+    Основной       - YouTube automation, AI video generation, YouTube traffic
+    Смежный        - practical tools for YouTube or AI video production
+    Периодический  - some target posts, but not enough to prove specialization
     Нерелевантный  - no meaningful connection to the target topics
 
 The rule-based classifier is fully offline.  An optional LLM can be plugged in
@@ -28,13 +28,19 @@ CATEGORY_PERIODIC = "Периодический"
 CATEGORY_IRRELEVANT = "Нерелевантный"
 CATEGORIES = (CATEGORY_MAIN, CATEGORY_ADJACENT, CATEGORY_PERIODIC, CATEGORY_IRRELEVANT)
 
-CORE_GROUPS = ("youtube", "youtube_automation", "ai_automation")
-ADJACENT_GROUPS = ("ai", "automation_tools", "content", "marketing")
+# This bot targets channel specialization in these three areas.  The broader
+# legacy groups below remain in the diagnostics, but cannot qualify a channel
+# by themselves.
+CORE_GROUPS = ("youtube_automation", "ai_video", "youtube_traffic")
+ADJACENT_GROUPS = ("creator_tools",)
 
 GROUP_LABELS = {
     "youtube": "YouTube",
     "youtube_automation": "YouTube Automation",
     "ai_automation": "AI Automation",
+    "ai_video": "AI video generation",
+    "youtube_traffic": "YouTube traffic and growth",
+    "creator_tools": "tools for YouTube and AI video production",
     "ai": "AI / нейросети",
     "automation_tools": "инструменты автоматизации",
     "content": "создание и монтаж контента",
@@ -82,25 +88,24 @@ GROUP_TERMS: dict[str, dict[str, float]] = {
     "youtube_automation": {
         "youtube automation": 6.0,
         "faceless youtube": 5.0,
-        "faceless channel*": 4.0,
-        "cash cow": 4.0,
+        "youtube channel automation": 6.0,
+        "faceless youtube channel*": 5.0,
         "youtube passive income": 4.0,
         "automated youtube": 4.0,
         "youtube cash cow": 5.0,
+        "cash cow youtube": 5.0,
         "автоматизац* youtube": 6.0,
         "автоматизац* ютуб*": 6.0,
         "безлик* youtube": 5.0,
         "безлик* ютуб*": 5.0,
-        "безлик* канал*": 3.5,
-        "автоматическ* создани* видео": 4.0,
+        "безлик* youtube канал*": 5.0,
+        "безлик* ютуб канал*": 5.0,
+        "youtube канал* без лица": 5.0,
+        "ютуб канал* без лица": 5.0,
         "создани* youtube канал* под ключ": 5.0,
-        "контент-завод*": 3.5,
-        "контент завод*": 3.5,
-        "фабрик* контент*": 3.0,
+        "автоматизац* youtube канал*": 6.0,
         "ютуб автоматизац*": 6.0,
-        "пассивн* доход* на youtube": 4.0,
-        "заработ* на безлик* канал*": 4.0,
-        "канал* без лица": 3.0,
+        "пассивн* доход* на youtube канал*": 4.0,
     },
     "ai": {
         "artificial intelligence": 3.5,
@@ -317,6 +322,79 @@ GROUP_TERMS: dict[str, dict[str, float]] = {
         "воронк*": 2.0,
         "конверси*": 1.5,
         "веб-аналитик*": 2.5,
+    },
+    # Specific target terms.  General AI, automation, editing, or marketing
+    # mentions intentionally do not qualify unless they describe these tasks.
+    "ai_video": {
+        "ai video generation": 5.0,
+        "ai video generator": 5.0,
+        "text to video": 4.5,
+        "image to video": 4.5,
+        "video generation workflow": 5.0,
+        "runway video generation": 4.5,
+        "kling video generation": 4.5,
+        "sora video generation": 4.5,
+        "veo video generation": 4.5,
+        "pika video generation": 4.5,
+        "ai avatar video": 4.0,
+        "ai generated video": 5.0,
+        "нейросет* для генерац* видео": 5.0,
+        "генерац* видео нейросет*": 5.0,
+        "создани* видео с помощью ai": 5.0,
+        "создани* видео с помощью нейросет*": 5.0,
+        "генерац* ролик* ai": 4.5,
+        "runway генерац* видео": 4.5,
+        "kling генерац* видео": 4.5,
+        "sora генерац* видео": 4.5,
+        "veo генерац* видео": 4.5,
+        "pika генерац* видео": 4.5,
+        "ai аватар* видео": 4.0,
+        "нейросетев* видеомонтаж*": 4.0,
+    },
+    "youtube_traffic": {
+        "youtube seo": 5.0,
+        "youtube growth": 5.0,
+        "youtube traffic": 5.0,
+        "youtube audience retention": 5.0,
+        "youtube thumbnail ctr": 5.0,
+        "youtube click through rate": 5.0,
+        "youtube recommendation algorithm": 4.5,
+        "youtube traffic source*": 4.5,
+        "get more youtube views": 4.5,
+        "youtube channel growth": 5.0,
+        "youtube impressions": 4.0,
+        "youtube title optimization": 4.5,
+        "seo для youtube": 5.0,
+        "продвижен* youtube канал*": 5.0,
+        "продвижен* ютуб канал*": 5.0,
+        "трафик* на youtube": 4.5,
+        "трафик* на ютуб": 4.5,
+        "источник* трафик* youtube": 4.5,
+        "источник* просмотров youtube": 4.5,
+        "удержан* аудитори* youtube": 5.0,
+        "удержан* зрител* youtube": 5.0,
+        "обложк* youtube ctr": 5.0,
+        "ctr обложк* youtube": 5.0,
+        "алгоритм* рекомендац* youtube": 4.5,
+        "увелич* просмотры youtube": 4.5,
+        "рост* youtube канал* просмот*": 5.0,
+    },
+    "creator_tools": {
+        "youtube thumbnail": 4.0,
+        "youtube video script": 4.0,
+        "ai voiceover for youtube": 4.0,
+        "youtube shorts editing": 4.0,
+        "youtube video editing workflow": 4.0,
+        "youtube production workflow": 4.0,
+        "youtube automation workflow": 4.5,
+        "ai video editing workflow": 4.0,
+        "обложк* youtube": 4.0,
+        "сценари* youtube видео": 4.0,
+        "озвучк* youtube видео": 4.0,
+        "монтаж* youtube shorts": 4.0,
+        "монтаж* youtube видео": 4.0,
+        "производств* youtube видео": 4.0,
+        "workflow для youtube канал*": 4.0,
     },
     "offtopic": {
         "новост*": 1.2,
@@ -684,29 +762,36 @@ def classify_channel(
     category = CATEGORY_IRRELEVANT
     reason_parts: list[str] = []
 
+    posts_analyzed = metrics["posts_analyzed"]
+    required_core_posts = max(3, math.ceil(posts_analyzed * 0.20))
+    required_adjacent_posts = max(3, math.ceil(posts_analyzed * 0.15))
+    strong_core_posts = round(strong_core_density * posts_analyzed)
+    strong_adjacent_posts = round(strong_adjacent_density * posts_analyzed)
+    enough_recent_posts = posts_analyzed >= 8
+
     if (
         relevance >= 58
         and core_score >= 20
         and core_score >= adjacent_score * 0.75
-        # Generic mentions ("YouTube" in a link caption) do not prove topic.
-        and (strong_title_core or strong_about_core or strong_core_density >= 0.45)
-        and (core_density >= 0.15 or title_core or about_core)
+        # A title or description alone is not proof of specialization. Require
+        # repeated, specific evidence in the recent post sample.
+        and enough_recent_posts
+        and strong_core_posts >= required_core_posts
+        and strong_core_density >= 0.20
         and offtopic_dominance < 0.40
     ):
         category = CATEGORY_MAIN
-        reason_parts.append("канал в основном посвящён YouTube / YouTube Automation / AI Automation")
+        reason_parts.append("регулярные публикации по YouTube-автоматизации, AI-видео или трафику")
     elif (
         relevance >= 35
         and adjacent_score >= 10
-        and (
-            strong_title_adjacent
-            or strong_about_adjacent
-            or strong_adjacent_density >= 0.40
-        )
+        and enough_recent_posts
+        and strong_adjacent_posts >= required_adjacent_posts
+        and strong_adjacent_density >= 0.15
         and offtopic_dominance < 0.55
     ):
         category = CATEGORY_ADJACENT
-        reason_parts.append("канал посвящён смежной теме: AI, автоматизация, контент или маркетинг")
+        reason_parts.append("регулярные практические инструменты для YouTube или AI-видео")
     elif (
         relevance >= 40
         and strong_topical_score >= 6
@@ -726,6 +811,8 @@ def classify_channel(
         category = CATEGORY_IRRELEVANT
         if offtopic_dominance >= 0.82 and offtopic_score > 0:
             reason_parts.append("преобладает другая тематика")
+        elif not enough_recent_posts:
+            reason_parts.append("недостаточно последних публикаций для проверки специализации")
         elif strong_topical_score < 6:
             reason_parts.append("тематические признаки слабые или разовые")
         elif topical_score < 7:
@@ -831,6 +918,10 @@ class ChannelClassifier:
     ) -> ClassificationResult:
         posts = [p for p in (posts or []) if p]
         result = classify_channel(title, about, posts)
+        # The LLM may explain borderline evidence, but it must not promote a
+        # channel that failed the specialization gate above.
+        if result.category in {CATEGORY_IRRELEVANT, CATEGORY_PERIODIC}:
+            return result
         if self.llm is None or not should_consult_llm(result, self.classify_all):
             return result
         try:

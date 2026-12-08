@@ -2,11 +2,9 @@
 
 Sources used:
   * global Telegram public-message search;
-  * catalog/index queries (public posts that list channels);
-  * t.me links and @mentions in search results;
-  * links found in the recent posts of discovered channels;
+  * links found in recent posts of accepted channels;
   * Telegram's channel recommendations;
-  * /seed channels supplied by the owner.
+  * owner-supplied /seed channels, which are trusted as graph starting points.
 
 No channel is joined, no user is messaged, and no invite links are followed.
 """
@@ -52,13 +50,22 @@ SEED_STOPWORDS = {
 }
 
 SEED_EXPANSIONS = {
-    "youtube": ("youtube автоматизация", "заработок на youtube"),
-    "youtube_automation": ("youtube automation", "безликий канал"),
-    "ai": ("нейросети для видео", "ai инструменты для контента"),
-    "ai_automation": ("автоматизация контента", "ai агенты"),
-    "automation_tools": ("автоматизация n8n", "no-code автоматизация"),
-    "content": ("монтаж видео", "видеопродакшен"),
-    "marketing": ("продвижение канала", "заработок на youtube"),
+    "youtube_automation": (
+        "автоматизация производства роликов для YouTube",
+        "faceless YouTube production workflow",
+    ),
+    "ai_video": (
+        "генерация видео нейросетью",
+        "AI video generation workflow",
+    ),
+    "youtube_traffic": (
+        "SEO продвижение YouTube видео",
+        "YouTube traffic growth strategy",
+    ),
+    "creator_tools": (
+        "обложки и CTR YouTube канала",
+        "AI video editing workflow",
+    ),
 }
 
 ProgressCallback = Callable[[int, int, "RunStats"], Awaitable[None]]
@@ -99,7 +106,7 @@ class RunStats:
             f"Добавлено новых: {self.new_channels}",
             f"Обновлено: {self.updated_channels}",
             f"Дубликатов: {self.duplicates}",
-            f"Отклонено как нерелевантные: {self.rejected}",
+            f"Отклонено как неспециализированные: {self.rejected}",
             f"Ошибок обработки: {self.errors}",
             f"Всего в базе: {total_active}/{max_channels}",
         ]
@@ -241,6 +248,7 @@ class DiscoveryEngine:
                 stats=stats.to_dict(),
                 last_query_index=last_index,
                 status="paused" if paused else "running",
+                current_query=plan[index] if index < len(plan) else None,
             )
             if progress and (index + 1) % max(1, self.settings.progress_every) == 0:
                 try:
@@ -261,16 +269,25 @@ class DiscoveryEngine:
             await self.store.finish_run(self._run_id, stats=stats.to_dict(), status="completed")
         return stats
 
-    async def seed(self, username: str) -> tuple[RunStats, str, list[str]]:
+    async def seed(self, username: str, *, run_id: int | None = None) -> tuple[RunStats, str, list[str]]:
         """Discover a channel by example and run additional related searches."""
         seed = username.strip().lstrip("@").split("/")[0]
         plan = [f"seed:{seed}"]
         stats = RunStats(queries_total=1)
         self._reset_session(stats)
-        self._run_id = await self.store.start_run(plan, kind="seed")
+        self._run_id = run_id or await self.store.start_run(plan, kind="seed")
 
         try:
-            item = await self._consider_username(seed, f"seed: @{seed}", depth=0, scan_related=True)
+            # A seed is explicitly supplied by the owner. Use it as a graph
+            # starting point even if its public profile has too little text
+            # for the automated specialization gate.
+            item = await self._consider_username(
+                seed,
+                f"seed: @{seed}",
+                depth=0,
+                scan_related=True,
+                force_scan=True,
+            )
         except FloodWaitPause as exc:
             stats.paused_seconds = exc.seconds
             await self.store.finish_run(self._run_id, stats=stats.to_dict(), status="completed")
@@ -283,6 +300,14 @@ class DiscoveryEngine:
             queries = self._seed_queries(item)
         if queries:
             stats.queries_total += len(queries)
+        await self.store.update_run(
+            self._run_id,
+            stats=stats.to_dict(),
+            last_query_index=1,
+            status="running",
+            current_query=f"Канал-образец: @{seed}",
+        )
+        if queries:
             for index, query in enumerate(queries):
                 if await self.store.count_active() >= self.settings.max_channels:
                     break
@@ -301,6 +326,13 @@ class DiscoveryEngine:
                 except Exception as exc:
                     stats.errors += 1
                     log.exception("Seed query failed: %r: %s", query, exc)
+                await self.store.update_run(
+                    self._run_id,
+                    stats=stats.to_dict(),
+                    last_query_index=index + 2,
+                    status="running",
+                    current_query=query,
+                )
                 await asyncio.sleep(max(0.0, self.settings.request_delay))
 
         # A seed run is not resumable via /resume (its plan is a channel, not a
@@ -365,13 +397,10 @@ class DiscoveryEngine:
 
         matched = details.get("matched", {}) or {}
         for group in (
-            "youtube",
             "youtube_automation",
-            "ai",
-            "ai_automation",
-            "automation_tools",
-            "content",
-            "marketing",
+            "ai_video",
+            "youtube_traffic",
+            "creator_tools",
         ):
             block = matched.get(group, {}) or {}
             for field_name in ("title", "about"):
@@ -386,7 +415,7 @@ class DiscoveryEngine:
 
         scores = details.get("group_scores", {}) or {}
         for group, score in sorted(scores.items(), key=lambda pair: pair[1], reverse=True):
-            if group == "offtopic" or score <= 0:
+            if group not in SEED_EXPANSIONS or score <= 0:
                 continue
             for phrase in SEED_EXPANSIONS.get(group, ()):
                 add(phrase)
@@ -415,7 +444,6 @@ class DiscoveryEngine:
 
     async def _execute_query(self, query: str) -> None:
         source = f"global search: {query}"
-        link_budget = max(10, self.settings.max_links_per_channel * 3)
         pages = await self._search_global(query)
         for result in pages:
             messages = list(getattr(result, "messages", []) or [])
@@ -428,22 +456,6 @@ class DiscoveryEngine:
                 if await self._should_stop_for_limit():
                     return
                 await self._consider_entity(chat, source, depth=0, scan_related=True)
-
-            for message in messages:
-                if link_budget <= 0 or await self._should_stop_for_limit():
-                    break
-                body = getattr(message, "message", "") or ""
-                for username in extract_usernames(body):
-                    if link_budget <= 0:
-                        break
-                    link_budget -= 1
-                    await self._consider_username(
-                        username,
-                        f"link in search: {query}",
-                        depth=1,
-                        scan_related=False,
-                    )
-                    await asyncio.sleep(max(0.0, self.settings.request_delay))
 
     async def _search_global(self, query: str) -> list[Any]:
         results: list[Any] = []
@@ -496,6 +508,9 @@ class DiscoveryEngine:
             return None
         if key in self._seen_usernames:
             self._stats.duplicates += 1
+            entity = self._resolved.get(key)
+            if entity is not None:
+                await self.store.append_source(int(entity.id), source)
             return None
 
         if key in self._resolved:
@@ -550,14 +565,17 @@ class DiscoveryEngine:
         username = (entity.username or "").casefold()
         if channel_id in self._seen_ids:
             self._stats.duplicates += 1
+            await self.store.append_source(channel_id, source)
             return None
         if username and username in self._seen_usernames:
             self._stats.duplicates += 1
+            await self.store.append_source(channel_id, source)
             return None
 
         self._seen_ids.add(channel_id)
         if username:
             self._seen_usernames.add(username)
+            self._resolved.setdefault(username, entity)
         self._stats.unique_channels += 1
 
         try:
@@ -570,6 +588,8 @@ class DiscoveryEngine:
             return None
         if not item:
             return None
+
+        item["run_id"] = self._run_id
 
         # OTHER-language channels are outside the RU/EN target even if they
         # happen to mention YouTube or AI.
@@ -763,7 +783,7 @@ class DiscoveryEngine:
 
 
 async def default_plan(settings: Settings) -> list[str]:
-    plan = list(all_queries(include_catalogs=True, include_extras=True))
+    plan = list(all_queries(include_catalogs=False, include_extras=True))
     if settings.query_limit and settings.query_limit > 0:
         plan = plan[: settings.query_limit]
     return plan
